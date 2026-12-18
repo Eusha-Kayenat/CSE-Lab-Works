@@ -1,0 +1,288 @@
+diff --git a/Makefile b/Makefile
+index a26f3db..46620c0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -151,6 +151,7 @@ UPROGS=\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+ 	$U/_sync\
++	$U/_test_scheduler\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -172,7 +173,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 31f23a3..5e99428 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,6 +124,8 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->tickets = 10;
++  p->rounds = 0;
+ 
+   // Allocate a trapframe page.
+   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+@@ -167,6 +169,8 @@ freeproc(struct proc *p)
+   p->chan = 0;
+   p->killed = 0;
+   p->xstate = 0;
++  p->tickets = 0;
++  p->rounds = 0;
+   p->state = UNUSED;
+ }
+ 
+@@ -222,6 +226,7 @@ userinit(void)
+ 
+   p = allocproc();
+   initproc = p;
++  p->tickets = 10;
+ 
+   p->cwd = namei("/");
+ 
+@@ -275,6 +280,9 @@ kfork(void)
+   }
+   np->sz = p->sz;
+ 
++  // inherit the parent's tickets.
++  np->tickets = p->tickets;
++
+   // copy saved user registers.
+   *(np->trapframe) = *(p->trapframe);
+ 
+@@ -418,6 +426,31 @@ kwait(uint64 addr)
+   }
+ }
+ 
++// Pseudorandom number generator for the lottery.
++int
++do_rand(unsigned long *ctx)
++{
++  long hi, lo, x;
++
++  x = (*ctx % 0x7ffffffe) + 1;
++  hi = x / 127773;
++  lo = x % 127773;
++  x = 16807 * lo - 2836 * hi;
++  if (x < 0)
++    x += 0x7fffffff;
++  x--;
++  *ctx = x;
++  return (x);
++}
++
++unsigned long rand_next = 1;
++
++int
++rand(void)
++{
++  return (do_rand(&rand_next));
++}
++
+ // Per-CPU process scheduler.
+ // Each CPU calls scheduler() after setting itself up.
+ // Scheduler never returns.  It loops, doing:
+@@ -441,30 +474,52 @@ scheduler(void)
+     intr_on();
+     intr_off();
+ 
+-    int found = 0;
++    // First pass: count the tickets of all runnable processes.
++    // Interrupts are off and there is only one CPU, so the set of
++    // runnable processes cannot change between the two passes.
++    int total = 0;
+     for (p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if (p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Don't re-enable interrupts on release.
+-        mycpu()->intena = 0;
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
+-        found = 1;
+-      }
++      if (p->state == RUNNABLE)
++        total += p->tickets;
+       release(&p->lock);
+     }
+-    if (found == 0) {
++
++    if (total == 0) {
+       // nothing to run; stop running on this core until an interrupt.
+       asm volatile("wfi");
++      continue;
++    }
++
++    // Draw the winning ticket in [0, total - 1].
++    int winning = rand() % total;
++
++    // Second pass: find the process holding the winning ticket.
++    int counter = 0;
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if (p->state == RUNNABLE) {
++        counter += p->tickets;
++        if (counter > winning) {
++          // Switch to chosen process.  It is the process's job
++          // to release its lock and then reacquire it
++          // before jumping back to us.
++          p->state = RUNNING;
++          p->rounds++;
++          c->proc = p;
++          swtch(&c->context, &p->context);
++
++          // Don't re-enable interrupts on release.
++          mycpu()->intena = 0;
++
++          // Process is done running for now.
++          // It should have changed its p->state before coming back.
++          c->proc = 0;
++          release(&p->lock);
++          break;
++        }
++      }
++      release(&p->lock);
+     }
+   }
+ }
+@@ -697,7 +752,8 @@ procdump(void)
+       state = states[p->state];
+     else
+       state = "???";
+-    printk("%d %s %s", p->pid, state, p->name);
++    printk("%d %s %s tickets=%d rounds=%d", p->pid, state, p->name,
++           p->tickets, p->rounds);
+     printk("\n");
+   }
+ }
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 5603697..6ec5f61 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -88,6 +88,8 @@ struct proc {
+   int killed;           // If non-zero, have been killed
+   int xstate;           // Exit status to be returned to parent's wait
+   int pid;              // Process ID
++  int tickets;          // Lottery tickets held
++  int rounds;           // Times the scheduler has picked this process
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..47bf648 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,7 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_settickets(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +131,7 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_settickets] = sys_settickets,
+   // clang-format on
+ };
+ 
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..948497a 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,4 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_settickets 23
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..aba04e8 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -110,3 +110,20 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// set the number of lottery tickets of the calling process.
++uint64
++sys_settickets(void)
++{
++  int n;
++  struct proc *p = myproc();
++
++  argint(0, &n);
++  if (n <= 0)
++    return -1;
++
++  acquire(&p->lock);
++  p->tickets = n;
++  release(&p->lock);
++  return 0;
++}
+diff --git a/user/test_scheduler.c b/user/test_scheduler.c
+new file mode 100644
+index 0000000..c896fa3
+--- /dev/null
++++ b/user/test_scheduler.c
+@@ -0,0 +1,20 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++  if (argc != 2) {
++    fprintf(2, "usage: test_scheduler tickets\n");
++    exit(1);
++  }
++
++  if (settickets(atoi(argv[1])) < 0) {
++    fprintf(2, "test_scheduler: tickets must be a positive integer\n");
++    exit(1);
++  }
++
++  // spin forever so the process stays runnable.
++  for (;;)
++    ;
++}
+diff --git a/user/user.h b/user/user.h
+index 29aad59..93f6248 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,7 @@ int getpid(void);
+ char *sys_sbrk(int, int);
+ int pause(int);
+ int uptime(void);
++int settickets(int);
+ int sync(void);
+ 
+ // ulib.c
+diff --git a/user/usys.pl b/user/usys.pl
+index 4d054e8..59d43b2 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,4 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("settickets");
